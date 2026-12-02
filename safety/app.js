@@ -13,11 +13,13 @@ const NATIVE = !!(window.Capacitor && window.Capacitor.isNativePlatform && windo
 const FIREBASE_CONFIG = (NATIVE || (location.protocol === 'https:' && /github\.io$|20visionelectric\.com$/.test(location.hostname))) ? {
   apiKey: "AIzaSyAbt-ULY8uhBIoxklQHEBPPOsfjSR1cQtM", authDomain: "vision-crew-connect.firebaseapp.com", projectId: "vision-crew-connect",
   storageBucket: "vision-crew-connect.firebasestorage.app", messagingSenderId: "808328932749", appId: "1:808328932749:web:3624188efff939c8d0a1c4" } : null;
+const TMO = (p, ms = 12000) => Promise.race([p, new Promise((_, r) => setTimeout(() => r({ code: 'timeout' }), ms))]);
+const IOS_NATIVE = !!(window.Capacitor && window.Capacitor.getPlatform && window.Capacitor.getPlatform() === 'ios');
 const CLOUD = (() => {
   const KINDS = ['users','sites','checkins','dailies','insps','equip','talks','incidents','actions','training','policysigs'];
   const OWN = ['checkins','dailies','insps','talks','incidents','training','policysigs'];
-  const PUBLIC_USER = ['id','name','trade','role','active','created','updated']; let denied = {}, warned = false;
-  let fs = null, auth = null, ready = false, sent = {}, queue = new Set(), status = 'off', admin = false, inited = false;
+  const PUBLIC_USER = ['id','name','trade','role','active','approvalPending','created','updated']; let denied = {}, warned = false;
+  let fs = null, auth = null, ready = false, sent = {}, queue = new Set(), status = 'off', admin = false, inited = false, stopAccess = null;
   const h = o => { const j = JSON.stringify(o); let x = 0; for (let i = 0; i < j.length; i++) x = (x * 31 + j.charCodeAt(i)) | 0; return x + ':' + j.length; };
   function load(src) { return new Promise((res, rej) => { const sc = document.createElement('script'); sc.src = src; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); }); }
   async function init() {
@@ -26,20 +28,85 @@ const CLOUD = (() => {
       const b = 'https://www.gstatic.com/firebasejs/10.12.2/';
       await load(b + 'firebase-app-compat.js'); await load(b + 'firebase-auth-compat.js'); await load(b + 'firebase-firestore-compat.js');
       firebase.initializeApp(FIREBASE_CONFIG, 'vss'); const app = firebase.app('vss'); auth = app.auth(); fs = app.firestore();
-      try { await auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL); } catch (e) {}
-      try { await fs.enablePersistence({ synchronizeTabs: true }); } catch (e) {}
+      if (IOS_NATIVE) { try { fs.settings({ experimentalForceLongPolling: true, merge: true }); } catch (e) {} }
+      try { await TMO(auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL), 5000); } catch (e) {}
+      try { await TMO(fs.enablePersistence({ synchronizeTabs: !IOS_NATIVE }), 5000); } catch (e) {}
       status = 'signed-out'; inited = true; return true;
     } catch (e) { status = 'error'; return false; }
   }
   async function checkAdmin(u) {
     admin = false;
-    try { if (u.email && u.email.toLowerCase() === 'info@20visionelectric.com') admin = true; else admin = (await fs.collection('admins').doc(u.uid).get()).exists; } catch (e) {}
+    try {
+      const {claims}=await u.getIdTokenResult();
+      if(claims.email_verified!==true)return false;
+      const email=String(claims.email||'').toLowerCase();
+      admin=['info@20visionelectric.com','20visionelectric@gmail.com','billing@20visionelectric.com'].includes(email) ||
+        (await fs.collection('admins').doc(u.uid).get({source:'server'})).exists;
+    } catch(e) {}
     return admin;
   }
   async function signIn(email, pass, create) {
     const r = create ? await auth.createUserWithEmailAndPassword(email, pass) : await auth.signInWithEmailAndPassword(email, pass);
-    if (create) { try { await r.user.sendEmailVerification(); } catch (e) {} }
-    await checkAdmin(r.user); status = 'on'; ready = true; return r.user;
+    if (create) { try { await TMO(r.user.sendEmailVerification(), 8000); } catch (e) {} }
+    try { await TMO(checkAdmin(r.user), 8000); } catch (e) {} status = 'checking access'; return r.user;
+  }
+  const profileRef=uid=>fs.collection('vss_users').doc(uid);
+  async function access(u,request){
+    const ref=profileRef(u.uid);
+    let snap=await ref.get({source:'server'});
+    if(!snap.exists){
+      const requested=request||{name:(u.email||'').split('@')[0]||'New worker',trade:''};
+      const profile={id:u.uid,name:admin?requested.name:'Pending worker',trade:admin?requested.trade:'',role:admin?'admin':'worker',
+        created:now(),active:admin,approvalPending:!admin};
+      const priv={email:u.email||'',phone:requested.phone||'',sto:requested.sto||'',...(!admin?{requestName:requested.name,requestTrade:requested.trade}:{})};
+      await fs.runTransaction(async tx=>{
+        if((await tx.get(ref)).exists)return;
+        tx.set(ref,profile);
+        tx.set(fs.collection('vss_private').doc(u.uid),priv);
+      });
+      snap=await ref.get({source:'server'});
+    }
+    if(!snap.exists)throw Error('Could not confirm access');
+    const profile=snap.data();
+    const result=profile.approvalPending===true?'pending':profile.active===false?'off':'approved';
+    if(result==='approved'){ready=true;status='on';}
+    return {result,profile};
+  }
+  function watchAccess(uid,onBlocked){
+    stopAccess?.();
+    stopAccess=profileRef(uid).onSnapshot({includeMetadataChanges:true},snap=>{
+      if(snap.metadata.fromCache||snap.metadata.hasPendingWrites||auth.currentUser?.uid!==uid)return;
+      const p=snap.exists?snap.data():null;
+      if(!p||p.approvalPending===true||p.active===false){ready=false;onBlocked();}
+    },e=>{if(e.code==='permission-denied'&&auth.currentUser?.uid===uid){ready=false;onBlocked();}});
+  }
+  async function listCrewAccess(){
+    if(!ready||!admin)throw Error('Admin required');
+    const result=await fs.collection('vss_users').get({source:'server'});
+    return Promise.all(result.docs.map(async d=>{
+      const p=d.data();
+      if(p.approvalPending!==true)return {...p,id:d.id};
+      const priv=await fs.collection('vss_private').doc(d.id).get({source:'server'});
+      const request=priv.data()||{};
+      return {...p,id:d.id,email:request.email||'',name:request.requestName||p.name,trade:request.requestTrade||p.trade};
+    }));
+  }
+  async function setAccess(uid,active){
+    if(!ready||!admin||uid===auth.currentUser?.uid)throw Error('Admin required');
+    const ref=profileRef(uid);
+    return fs.runTransaction(async tx=>{
+      const snap=await tx.get(ref);
+      if(!snap.exists)throw Error('Account not found');
+      const next={active,approvalPending:false};
+      if(active&&snap.data().approvalPending===true){
+        const personal=await tx.get(fs.collection('vss_private').doc(uid));
+        const request=personal.data()||{};
+        if(!request.requestName)throw Error('Signup details are missing');
+        next.name=request.requestName;next.trade=request.requestTrade||'';
+      }
+      tx.update(ref,next);
+      return next;
+    });
   }
   async function reset(email) { await auth.sendPasswordResetEmail(email); }
   async function crewName(uid) { try { const d = await fs.collection('users').doc(uid).get(); if (d.exists) { const x = d.data(); return { name: [x.first, x.last].filter(Boolean).join(' ') || x.name || '', phone: x.phone || '' }; } } catch (e) {} return null; }
@@ -76,13 +143,15 @@ const CLOUD = (() => {
         try {
           if (denied[kind + rec.id] === k) continue;
           const me = auth.currentUser.uid;
-          if (kind === 'users' && !admin && rec.id !== me) { sent[kind][rec.id] = k; continue; }
+          if (kind === 'users' && (rec.approvalPending===true || (!admin && rec.id !== me))) { sent[kind][rec.id] = k; continue; }
           const [doc, files] = strip(rec, kind);
           for (const [id, data] of files) if (!(sent.files || {})[id]) { await putFile(id, data); (sent.files = sent.files || {})[id] = 1; }
           if (kind === 'users') {
             const pub = {}, priv = {};
             for (const f in doc) { if (f === 'pin') continue; (PUBLIC_USER.includes(f) ? pub : priv)[f] = doc[f]; }
-            await fs.collection('vss_users').doc(rec.id).set(pub);
+            // Access comes only from a server-acknowledged signup or the explicit admin action.
+            delete pub.active; delete pub.approvalPending;
+            await profileRef(rec.id).update(pub);
             await fs.collection('vss_private').doc(rec.id).set(priv);
           } else await fs.collection('vss_' + kind).doc(rec.id).set(doc);
           sent[kind][rec.id] = k;
@@ -116,7 +185,7 @@ const CLOUD = (() => {
         }
         if (kind === 'users') {
           const priv = admin ? (await fs.collection('vss_private').get()).docs : [await fs.collection('vss_private').doc(uid).get()].filter(d => d.exists);
-          for (const d of priv) { const p = await fix(d.data()); const u = S.users.find(x => x.id === d.id); if (u) Object.assign(u, p); }
+          for (const d of priv) { const p = await fix(d.data()); const u = S.users.find(x => x.id === d.id); if (u) {Object.assign(u,p);if(u.approvalPending===true&&admin){u.name=p.requestName||u.name;u.trade=p.requestTrade||u.trade;}} }
         }
         for (const r of S[kind]) if (snap.docs.some(d => d.id === r.id)) sent[kind][r.id] = h(r);
         saveLocal(kind);
@@ -140,8 +209,8 @@ const CLOUD = (() => {
       await fs.collection('vss_meta').doc('deleted').set({ ids: firebase.firestore.FieldValue.arrayUnion(rec.id) }, { merge: true });
     } catch (e) { toast('Could not delete from the cloud right now. Try again with signal.'); }
   }
-  async function resume() { const u = await new Promise(r => { const off = auth.onAuthStateChanged(x => { off(); r(x); }); }); if (u) { await checkAdmin(u); ready = true; status = 'on'; await pull(); pushAll(); } return u; }
-  async function signOut() { try { await auth?.signOut(); } catch (e) {} ready = false; status = 'signed-out'; }
+  async function resume() { const u = await new Promise(r => { const off = auth.onAuthStateChanged(x => { off(); r(x); }); }); if(u)try{await TMO(checkAdmin(u),8000);}catch(e){} return u; }
+  async function signOut() { stopAccess?.();stopAccess=null;ready=false;admin=false;queue.clear();sent={};denied={};warned=false;status='signed-out';try { await auth?.signOut(); } catch (e) {} }
   // This queue is separate from worker profiles and safety records.
   const deletionRef = uid => fs.collection('vss_account_deletions').doc(uid);
   function deletionAuth(uid) {
@@ -177,7 +246,7 @@ const CLOUD = (() => {
   async function remove(kind, id) { if (!ready || !fs) return; try { await fs.collection('vss_' + kind).doc(id).delete(); } catch (e) {} }
   async function guestSign(rec) { if (!await init()) throw new Error('offline'); await fs.collection('vss_policysigs').doc(rec.id).set(rec); }
   const label = () => status === 'on' ? 'Saved to cloud' : 'Cloud: ' + status;
-  return { purge, requestDeletion, readDeletion, listDeletions, completeDeletion, loadTomb, dropTomb, isDead: id => tomb.has(id), init, signIn, reset, guestSign, remove, crewName, push, pull, pushAll, resume, signOut, label, get status() { return status; }, get admin() { return admin; }, get user() { return auth && auth.currentUser; }, get on() { return !!FIREBASE_CONFIG; } };
+  return { access, watchAccess, setAccess, listCrewAccess, purge, requestDeletion, readDeletion, listDeletions, completeDeletion, loadTomb, dropTomb, isDead: id => tomb.has(id), init, signIn, reset, guestSign, remove, crewName, push, pull, pushAll, resume, signOut, label, get status() { return status; }, get admin() { return admin; }, get user() { return auth && auth.currentUser; }, get on() { return !!FIREBASE_CONFIG; } };
 })();
 
 let ME=null;
@@ -214,7 +283,14 @@ const PREVIEW=(()=>{try{return window.self!==window.top}catch(e){return true}})(
 function toast(m){const t=document.createElement('div');t.className='toast';t.textContent=m;document.body.appendChild(t);setTimeout(()=>t.remove(),3200)}
 async function hash(pin,salt){try{const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(salt.toLowerCase()+':'+pin));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('')}catch(e){let h=0;for(const c of salt+pin)h=(h*31+c.charCodeAt(0))|0;return 'f'+h}}
 function dist(a,b,c,d){const R=6371e3,r=x=>x*Math.PI/180,dl=r(c-a),dn=r(d-b);const h=Math.sin(dl/2)**2+Math.cos(r(a))*Math.cos(r(c))*Math.sin(dn/2)**2;return 2*R*Math.asin(Math.sqrt(h))}
-function getLoc(){return new Promise((res,rej)=>{
+const NGEO=()=>window.Capacitor&&window.Capacitor.isNativePlatform&&window.Capacitor.isNativePlatform()&&window.Capacitor.Plugins&&window.Capacitor.Plugins.Geolocation;
+async function getLoc(){const G=NGEO();if(!G)return webLoc();
+  try{let p=await G.checkPermissions();if(p.location!=='granted')p=await G.requestPermissions({permissions:['location']});
+    if(p.location==='denied')throw {code:1};
+    const x=await G.getCurrentPosition({enableHighAccuracy:true,timeout:20000,maximumAge:0});
+    return {lat:+x.coords.latitude.toFixed(6),lng:+x.coords.longitude.toFixed(6),acc:Math.round(x.coords.accuracy),at:now()}}
+  catch(e){throw (e&&e.code===1)||/denied|permission/i.test(String(e&&e.message||''))?'Location is turned off or blocked for this app. Turn on location in your phone settings and allow it for this app, then try again.':'Could not get your location. Step outside or near a window and try again.'}}
+function webLoc(){return new Promise((res,rej)=>{
   if(!navigator.geolocation)return rej('This phone has no location service.');
   navigator.geolocation.getCurrentPosition(p=>res({lat:+p.coords.latitude.toFixed(6),lng:+p.coords.longitude.toFixed(6),acc:Math.round(p.coords.accuracy),at:now()}),
     e=>{ if(PREVIEW)return res({lat:43.7615,lng:-79.4111,acc:0,at:now(),demo:true});
@@ -233,7 +309,7 @@ const TABS=[['home','Home','M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1
 
 function render(){
   const app=$('#app');
-  if(!ME){app.innerHTML=location.hash==='#sign-policy'?guestPolicyView():authView();bindSig();return}
+  if(!ME){app.innerHTML=location.hash==='#sign-policy'?guestPolicyView():(accessMessage?'<div class="infobox" role="status">'+esc(accessMessage)+'</div>':'')+authView();bindSig();return}
   if(location.hash==='#sign-policy'){try{history.replaceState(null,'',location.pathname)}catch(e){}V={view:'policy',p:{}}}
   const v=VIEWS[V.view]||VIEWS.home;
   const ci=activeCheckin();
@@ -245,7 +321,32 @@ function render(){
 function tabOf(v){if(v==='policy')return 'policy';if(['talks','talkrun'].includes(v))return 'talks';if(['inspect','inspform'].includes(v))return 'inspect';if(['records','record'].includes(v))return 'records';if(['home','checkin','daily','incident'].includes(v))return 'home';return 'more'}
 
 /* ================= auth ================= */
-let authMode='in';
+let authMode='in',accessMessage='';
+const accessText=state=>state==='pending'?'Your Site Safety account is waiting for approval from 20 Vision. Check your email to confirm your address, then sign in again after the office approves you.':state==='off'?'Your Site Safety access is turned off. Contact the office.':'Site Safety could not verify your access. Connect to the internet and sign in again.';
+async function enterSafety(u,request){
+  const {result,profile}=await TMO(CLOUD.access(u,request),18000);
+  if(result!=='approved')return result;
+  const prev=S.users.find(x=>x.id===u.uid)||{};
+  const cached=Object.assign({},prev,profile,{id:u.uid,email:u.email||prev.email||''});
+  if(CLOUD.admin)cached.role='admin';
+  else if(cached.role==='admin')cached.role='worker';
+  S.users=S.users.filter(x=>x.id!==u.uid).concat(cached);
+  await TMO(CLOUD.pull(),20000).catch(()=>{});
+  const worker=S.users.find(x=>x.id===u.uid);
+  if(!worker||worker.active===false||worker.approvalPending===true)return worker?.approvalPending?'pending':'off';
+  worker.role=cached.role;
+  ME=worker;accessMessage='';saveLocal('users');
+  try{localStorage.setItem(SESSION_KEY,ME.id)}catch(e){}
+  CLOUD.watchAccess(u.uid,()=>exitSafety('off'));
+  CLOUD.pushAll();
+  return 'approved';
+}
+async function exitSafety(state){
+  ME=null;D={};authMode='in';accessMessage=accessText(state);
+  try{localStorage.removeItem(SESSION_KEY)}catch(e){}
+  await TMO(CLOUD.signOut(),4000).catch(()=>{});
+  render();
+}
 const remOff=()=>{try{return localStorage.getItem('vss-rem')==='0'}catch(e){return false}};
 const rememberedEmail=()=>{try{return localStorage.getItem('vss-rem')==='0'?'':(localStorage.getItem('vss-email')||'')}catch(e){return ''}};
 const BIO={native:false,saved:false,used:false,server:'sitesafety.20visionelectric.com',
@@ -304,17 +405,12 @@ async function authSubmit(e){
     try{if(!await CLOUD.init())throw {code:'net'};fu=await CLOUD.signIn(email,pin,up)}
     catch(err){btn.disabled=false;btn.textContent=up?'Create my account':'Sign in';
       const c=err.code||'';return toast(c.includes('email-already-in-use')?'That email already has an account (maybe from Crew Connect). Sign in instead.':c.includes('weak-password')?'Pick a stronger password.':c==='net'||c.includes('network')?'No internet. Try again when you have signal.':up?'Could not create the account.':(BIO.used?(BIO.forget(),'Your password has changed. Type your new password.'):'Email or password is wrong.'))}
-    await CLOUD.pull();
-    let u=S.users.find(x=>x.id===fu.uid);
-    if(!u){const cc=await CLOUD.crewName(fu.uid);
-      u={id:fu.uid,name:up?$('#a-name').value.trim():(cc?.name||email.split('@')[0]),email,phone:up?$('#a-phone').value.trim():(cc?.phone||''),trade:up?mkJob($('#a-trade').value,$('#a-yr').value):'',sto:up?($('#a-sto')?.value||'').trim():'',role:'worker',created:now(),active:true};
-      S.users.push(u)}
-    if(u.active===false){await CLOUD.signOut();btn.disabled=false;return toast('This account is turned off. Ask the office.')}
-    if(CLOUD.admin&&u.role!=='admin')u.role='admin';
-    save('users');ME=u;CLOUD.pushAll();
-    try{localStorage.setItem(SESSION_KEY,ME.id)}catch(e){}
-    await rememberLogin(email,pin,up);
-    if(up){toast('Account created. Check your email to confirm it. Now finish your profile.');return go('profile',{id:u.id})}
+    const requested=up?{name:$('#a-name').value.trim().slice(0,160),trade:mkJob($('#a-trade').value,$('#a-yr').value).slice(0,100),
+      phone:$('#a-phone').value.trim(),sto:($('#a-sto')?.value||'').trim()}:null;
+    const result=await enterSafety(fu,requested).catch(()=>'unavailable');
+    if(result!=='approved')return exitSafety(result);
+    const u=ME;
+    await TMO(rememberLogin(email,pin,up),8000).catch(()=>{});
     if(!u.trade){toast('Welcome. Choose your job title and finish your profile.');return go('profile',{id:u.id})}
     if(!u.photo&&!u.hired)return go('profile',{id:u.id});
     return go('home');
@@ -380,7 +476,7 @@ VIEWS.home=()=>{
 VIEWS.checkin=()=>{
   const sites=S.sites.filter(s=>s.active!==false);
   const other=`<div class="card"><h3>${sites.length?'Job not on the list?':'Check in to your job'}</h3><p class="small mute">Type the job name or address. Your GPS location is still recorded, and the office sees it as an unlisted site.</p><label class="f" for="ci-other">Job name or address</label><input id="ci-other" placeholder="e.g. 123 Main St, Brampton"><p></p><button class="btn pri" data-act="doCheckinOther">Check in here</button></div>`;
-  return `<h1>Check in to a site</h1><p>Your location is recorded with every check-in, checklist, inspection and talk. This is the proof COR auditors and inspectors look for.</p>
+  return `<h1>Check in to a site</h1><p>Site Safety records location at check-in, checkout and when you submit safety records. While you remain checked in and the app is running, it also attempts a location reading every 15 minutes, including during breaks if you stay checked in. This helps authorized office staff check jobsite presence and safety. It is not live tracking.</p>
   ${sites.length?`<div class="card">${sites.map(s=>`<div class="chk"><div><b>${esc(s.name)}</b><div class="small mute">${esc(s.address||'')}</div></div><button class="btn pri sm" data-act="doCheckin" data-v="${esc(s.id)}">Check in here</button></div>`).join('')}</div><p></p>`:`<div class="infobox">No job sites added yet.${isAdmin()?' <button class="btn sm" data-act="go" data-v="sites">Add a site</button>':''}</div><p></p>`}${other}`};
 async function doCheckinOther(){
   const name=($('#ci-other')?.value||'').trim().slice(0,120);if(!name)return toast('Type the job name or address.');
@@ -615,6 +711,42 @@ VIEWS.records=()=>{
   <div class="card">${rows.length?`<div class="list">${rows.slice(0,200).map(([k,r])=>`<div class="it" data-act="openRec" data-k="${k}" data-v="${esc(r.id)}"><span class="pill ${recPill(k,r)[0]}">${esc(KIND[k][0])}</span><div class="m"><b>${esc(recTitle(k,r))}</b><div class="small mute">${fmt(r.at||r.inAt)} • ${esc(userName(r.userId))} • ${esc(siteName(r.siteId))}</div></div><span class="small">${esc(recPill(k,r)[1])}</span></div>`).join('')}</div>`:'<p class="mute">No records yet.</p>'}</div>`};
 function recTitle(k,r){if(k==='policysigs')return 'Company policy signed by '+r.name;return k==='insps'?(INSP[r.type]?.name||r.type)+' '+(r.f?.serial||''):k==='talks'?r.title:k==='incidents'?(INC_TYPES.find(t=>t[0]===r.type)||[])[1]:k==='dailies'?(r.task||'Daily check').slice(0,60):'Checked in'}
 function recPill(k,r){if(k==='policysigs')return r.guest?['warn',r.role||'Guest']:['ok','Signed'];if(k==='insps')return r.pass?['ok','Pass']:['bad','Fail'];if(k==='incidents')return r.investigation?['ok','Investigated']:['bad','Open'];if(k==='checkins')return r.far?['warn','Flag']:['ok',r.outAt?'Left':'On site'];if(k==='dailies')return Object.values(r.ans||{}).includes('n')?['warn','Issues']:['ok','OK'];return ['ok','']}
+function latestCheckinLocation(checkin){
+  const pings=Array.isArray(checkin.pings)?checkin.pings:[];
+  const samples=[
+    [checkin.loc,'Check-in',checkin.inAt],
+    ...pings.map(p=>[p,'Check-in log',null]),
+    [checkin.outLoc,'Checkout',checkin.outAt]
+  ];
+  let latest=null;
+  for(const [point,label,fallback] of samples){
+    if(!point||!Number.isFinite(point.lat)||Math.abs(point.lat)>90||
+       !Number.isFinite(point.lng)||Math.abs(point.lng)>180)continue;
+    const at=point.at||fallback;
+    const time=typeof at==='string'?Date.parse(at):NaN;
+    if(!Number.isFinite(time))continue;
+    if(!latest||time>latest.time||(time===latest.time&&label==='Checkout')){
+      latest={point,label,at,time};
+    }
+  }
+  return latest;
+}
+function officeCheckinLocation(checkin){
+  if(!isOffice())return '';
+  const latest=latestCheckinLocation(checkin);
+  const intro='<div class="card noprint"><h3>Latest recorded location</h3>';
+  if(!latest)return intro+'<p class="mute">No dated location reading available for this check-in.</p></div>';
+  const {point,label,at}=latest;
+  const stamp=new Date(at).toLocaleString('en-CA',{
+    year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZoneName:'short'
+  });
+  const accuracy=Number.isFinite(point.acc)&&point.acc>=0?' (±'+Math.round(point.acc)+' m)':'';
+  const link='https://maps.google.com/?q='+encodeURIComponent(point.lat+','+point.lng);
+  return intro+'<p class="small mute">Last saved reading, not live.</p><dl class="kv">'+
+    '<dt>Recorded at</dt><dd>'+esc(stamp)+'</dd><dt>Reading</dt><dd>'+esc(label)+'</dd>'+
+    '<dt>GPS</dt><dd>'+esc(point.lat+', '+point.lng+accuracy)+(point.demo?' • PREVIEW ONLY':'')+
+    ' • <a href="'+esc(link)+'" target="_blank" rel="noopener noreferrer">Open in Google Maps</a></dd></dl></div>';
+}
 VIEWS.record=()=>{
   const {k,id}=V.p;const r=S[k].find(x=>x.id===id);if(!r)return '<p>Record not found.</p>';
   const head=`<div class="row noprint"><button class="btn sm" data-act="tab" data-v="records">Back</button><button class="btn sm pri" data-act="pdf">Save as PDF</button>${NATIVE?'':'<button class="btn sm" data-act="print">Print</button>'}${isAdmin()?`<button class="btn sm red" data-act="delRec" data-k="${k}" data-v="${esc(id)}">Delete record</button>`:''}</div><p></p><div id="rec">
@@ -635,7 +767,7 @@ VIEWS.record=()=>{
   if(k==='checkins')body=`<div class="card"><dl class="kv"><dt>Arrived</dt><dd>${fmt(r.inAt)}</dd><dt>Left</dt><dd>${fmt(r.outAt)||'Still on site'}</dd><dt>Distance</dt><dd>${r.dist!=null?r.dist+' m from site pin':'Site has no pin'}</dd><dt>Flag</dt><dd>${esc(r.reason||'None')}</dd><dt>Location logs</dt><dd>${(r.pings||[]).length}</dd></dl></div>`;
   if(k==='incidents')body=incBody(r);
   if(k==='policysigs')body=`<div class="card"><p>${esc(POLICY_AGREE)}</p><dl class="kv"><dt>Name</dt><dd>${esc(r.name)}</dd><dt>Role</dt><dd>${esc(r.role||'Employee')}</dd>${r.org?`<dt>School / company</dt><dd>${esc(r.org)}</dd>`:''}${r.email?`<dt>Email</dt><dd>${esc(r.email)}</dd>`:''}${r.phone?`<dt>Phone</dt><dd>${esc(r.phone)}</dd>`:''}<dt>Policy version</dt><dd>${esc(r.version)}</dd><dt>Signed</dt><dd>${fmt(r.at)}</dd></dl><h3>Signature</h3><img src="${img(r.sig)}" alt="Signature" style="max-width:280px;background:#fff">${r.minor?`<h3>Parent / guardian</h3><p>${esc(r.gName)}</p><img src="${img(r.gSig)}" alt="Guardian signature" style="max-width:280px;background:#fff">`:''}<p class="small mute">Policy issued by ${esc(POLICY_SIGNER)}</p></div>`;
-  return head+body+'</div>'};
+  return head+body+'</div>'+(k==='checkins'?officeCheckinLocation(r):'')};
 function incBody(r){
   const t=new Date(r.when||r.at);const dl=h=>new Date(t.getTime()+h*36e5);
   const deadlines={critical:[['Phone Ministry (1-877-202-0008)',0],['Written report to Ministry, JHSC/rep, union',48],['WSIB Form 7',72]],medical:[['Written notice to JHSC/rep (s.52)',96],['WSIB Form 7',72]],lost:[['Written notice to JHSC/rep (s.52)',96],['WSIB Form 7',72]],shock:[['Medical assessment',0],['Written notice to JHSC/rep (s.52)',96],['WSIB Form 7',72]],property:[['Check if s.53 notice is needed (2 days)',48]]}[r.type]||[];
@@ -900,8 +1032,8 @@ VIEWS.siteedit=()=>{const s=D;return `<h1>${s.id?'Edit site':'New site'}</h1><di
   <label class="f" for="s-rad">On-site radius (metres)</label><input id="s-rad" data-bind="radius" inputmode="numeric" value="${+s.radius||300}">
   <label class="f" for="s-act">Status</label><select id="s-act" data-bind="activeS"><option value="1" ${s.active!==false?'selected':''}>Active</option><option value="0" ${s.active===false?'selected':''}>Closed</option></select>
   <p></p><div class="row"><button class="btn pri" data-act="saveSite">Save site</button><button class="btn" data-act="go" data-v="sites">Cancel</button></div></div>`};
-VIEWS.crew=()=>`<h1>Crew</h1><p>Each worker creates their own account on the app. Set roles here.</p><div class="card scroll"><table><tr><th>Name</th><th>Trade</th><th>Role</th><th>Status</th></tr>
-  ${S.users.map(u=>`<tr><td><a href="#" data-act="go" data-v="profile" data-k="${esc(u.id)}"><b>${esc(u.name)}</b></a><div class="small mute">${esc(u.email)} ${esc(u.phone||'')}</div></td><td>${esc(u.trade)}</td><td>${isAdmin()&&u.id!==ME.id?`<select data-act-change="role" data-v="${esc(u.id)}"><option ${u.role==='worker'?'selected':''}>worker</option><option ${u.role==='supervisor'?'selected':''}>supervisor</option><option value="hr" ${u.role==='hr'?'selected':''}>HR</option><option ${u.role==='admin'?'selected':''}>admin</option></select>`:esc(u.role)}</td><td>${isAdmin()&&u.id!==ME.id?`<button class="btn sm" data-act="toggleUser" data-v="${esc(u.id)}">${u.active===false?'Turn on':'Turn off'}</button>`:(u.active===false?'Off':'Active')}</td></tr>`).join('')}</table></div>`;
+VIEWS.crew=()=>`<h1>Crew</h1><p>New workers need office approval before they can access Site Safety. Manage access and roles here.</p>${isAdmin()&&CLOUD.on?'<button class="btn sm" data-act="refreshCrewAccess">Refresh accounts</button><p></p>':''}<div class="card scroll"><table><tr><th>Name</th><th>Trade</th><th>Role</th><th>Status</th></tr>
+  ${S.users.filter(u=>isAdmin()||u.approvalPending!==true).map(u=>`<tr><td><a href="#" data-act="go" data-v="profile" data-k="${esc(u.id)}"><b>${esc(u.name)}</b></a><div class="small mute">${esc(u.email)} ${esc(u.phone||'')}</div></td><td>${esc(u.trade)}</td><td>${isAdmin()&&u.id!==ME.id&&u.approvalPending!==true?`<select data-act-change="role" data-v="${esc(u.id)}"><option ${u.role==='worker'?'selected':''}>worker</option><option ${u.role==='supervisor'?'selected':''}>supervisor</option><option value="hr" ${u.role==='hr'?'selected':''}>HR</option><option ${u.role==='admin'?'selected':''}>admin</option></select>`:esc(u.role)}</td><td>${isAdmin()&&u.id!==ME.id?`<button class="btn sm" data-act="toggleUser" data-v="${esc(u.id)}">${u.approvalPending===true?'Approve access':u.active===false?'Restore access':'Revoke access'}</button>${u.approvalPending===true?'<div class="small mute">Pending approval</div>':''}`:(u.active===false?'Off':'Active')}</td></tr>`).join('')}</table></div>`;
 VIEWS.equiplist=()=>`<h1>Equipment list</h1><p>Every tool, lift, ladder and harness inspected through the app (COR element 7).</p><div class="card scroll"><table><tr><th>Item</th><th>Serial</th><th>Status</th><th>Last inspection</th><th>Dates</th></tr>
   ${S.equip.map(q=>`<tr><td>${esc(INSP[q.type]?.name||q.type)}</td><td>${esc(q.serial)}</td><td><span class="pill ${q.status==='out'?'bad':'ok'}">${q.status==='out'?'Out of service':'In service'}</span></td><td>${fmt(q.lastInsp)}</td><td class="small">${['expiry','annual','tag','test','cal','card'].filter(k=>q.fields?.[k]).map(k=>k+': '+q.fields[k]).join('<br>')}</td></tr>`).join('')||'<tr><td colspan="5" class="mute">Nothing inspected yet.</td></tr>'}</table></div>`;
 VIEWS.exportv=()=>`<h1>Export and backup</h1><p>Download records for an IHSA auditor, the Ministry, or your files. Records must be kept at least one year after a project ends (O. Reg. 213/91 s.19).</p>
@@ -989,7 +1121,31 @@ const ACT={
   editSite:t=>{const s=S.sites.find(x=>x.id===t.dataset.v);D=s?{...s,activeS:s.active===false?'0':'1'}:{radius:300};go('siteedit')},
   siteHere:async()=>{try{const l=await getLoc();D.lat=l.lat;D.lng=l.lng;$('#s-lat').value=l.lat;$('#s-lng').value=l.lng;toast('Location set (±'+l.acc+' m).')}catch(m){toast(m)}},
   saveSite:()=>{if(!D.name?.trim())return toast('Give the site a name.');const lat=D.lat===''||D.lat==null?null:+D.lat,lng=D.lng===''||D.lng==null?null:+D.lng;if((lat!=null&&isNaN(lat))||(lng!=null&&isNaN(lng)))return toast('Latitude and longitude must be numbers.');const s={...D,lat,lng,radius:+D.radius||300,active:D.activeS!=='0'};delete s.activeS;if(!s.id){s.id=uid();S.sites.push(s)}else Object.assign(S.sites.find(x=>x.id===s.id),s);save('sites');D={};toast('Site saved.');go('sites')},
-  toggleUser:t=>{const u=S.users.find(x=>x.id===t.dataset.v);u.active=u.active===false;save('users');render()},
+  refreshCrewAccess:async t=>{
+    if(!isAdmin()||!CLOUD.on)return;
+    t.disabled=true;
+    try{
+      const people=await TMO(CLOUD.listCrewAccess(),15000);
+      if(!isAdmin())return;
+      for(const p of people){
+        const i=S.users.findIndex(x=>x.id===p.id);
+        if(i<0)S.users.push(p);else Object.assign(S.users[i],{active:true,approvalPending:false},p);
+      }
+      saveLocal('users');render();
+    }catch(e){t.disabled=false;toast('Could not refresh accounts. Check your connection.');}
+  },
+  toggleUser:async t=>{
+    const u=S.users.find(x=>x.id===t.dataset.v);
+    if(!isAdmin()||!u||u.id===ME.id)return;
+    const active=u.active===false||u.approvalPending===true;
+    if(!await ask(active?'Grant Site Safety access?':'Revoke Site Safety access?',esc(u.name),active?'Grant access':'Revoke access',!active))return;
+    t.disabled=true;
+    try{
+      if(CLOUD.on)Object.assign(u,await TMO(CLOUD.setAccess(u.id,active),15000));
+      else {u.active=active;u.approvalPending=false;}
+      saveLocal('users');render();toast(active?'Access granted.':'Access revoked.');
+    }catch(e){t.disabled=false;toast('Access change not confirmed. Refresh before trying again.');}
+  },
   exp:t=>exportData(t.dataset.v),
   delMe:async()=>{
     const id=ME?.id;if(!id||!CLOUD.on)return;
@@ -1042,13 +1198,18 @@ function exportData(kind){
   for(const k of KEYS){const v=await get(k);if(v!==undefined)S[k]=v}
   if(!db)toast('This browser cannot save records. Open the app in Chrome.');
   if(CLOUD.on){$('#app').innerHTML='<p style="text-align:center;margin-top:30vh">Loading…</p>';
-    if(await CLOUD.init()){const fu=await CLOUD.resume();if(fu){ME=S.users.find(u=>u.id===fu.uid&&u.active!==false)||null;if(ME&&CLOUD.admin&&ME.role!=='admin'){ME.role='admin';save('users')}}}
-    else{try{const sid=localStorage.getItem(SESSION_KEY);ME=S.users.find(u=>u.id===sid&&u.active!==false)||null}catch(e){}if(ME)toast('Offline: records will upload when you have signal.')}}
+    if(await CLOUD.init()){
+      const fu=await TMO(CLOUD.resume(),15000).catch(()=>null);
+      if(fu){
+        const result=await enterSafety(fu,null).catch(()=>'unavailable');
+        if(result!=='approved')await exitSafety(result);
+      }
+    }else accessMessage=accessText('unavailable');}
   else{try{const sid=localStorage.getItem(SESSION_KEY);ME=S.users.find(u=>u.id===sid&&u.active!==false)||null}catch(e){}}
-  await BIO.check();
+  try{await TMO(BIO.check(),5000)}catch(e){}
   $('#tk').textContent=TICKER.join('   •   ');
   render();
-  if(!ME&&CLOUD.on&&BIO.saved)setTimeout(()=>{if(!ME&&$('#authf'))bioSignIn()},400);
+  if(!ME&&!accessMessage&&CLOUD.on&&BIO.saved)setTimeout(()=>{if(!ME&&$('#authf'))bioSignIn()},400);
   setInterval(()=>{if(ME&&activeCheckin())ping()},15*60*1000);
 })();
 }
